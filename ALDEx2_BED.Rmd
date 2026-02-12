@@ -1,0 +1,691 @@
+---
+title: "DA Ancom"
+output: html_document
+date: "2025-10-01"
+---
+
+```{r}
+library(phyloseq)
+library(vegan)
+library(ggplot2)
+library(ape)
+library(plyr)
+library(multcomp)
+library(MicrobiomeStat)
+library(dplyr)
+library(tidyr)
+
+comp_matr<-function(M1,M2){
+
+INT<-intersect(colnames(M1),colnames(M2))
+M1b<-M1[INT,INT]
+M2b<-M2[INT,INT]
+M1b.pc<-pcoa(M1b)
+M2b.pc<-pcoa(M2b)
+
+PR<-protest(M1b.pc$vectors,M2b.pc$vectors)
+MN<-mantel(as.dist(M1b),as.dist(M2b),method = "spearman")
+
+RES<-list(as.dist(M1b),as.dist(M2b),PR,MN)
+names(RES)<-c("dist1","dist2","Protest","Mantel")
+RES
+}
+
+#function cleaning NAs in phyloseq tax_table
+manage_unassigned<-function(PHYLOSEQ,UNASS_STRING=NA,ADD,AFTER=TRUE){
+   TAXall<-data.frame(tax_table(PHYLOSEQ),stringsAsFactors = F)
+   if(!is.na(UNASS_STRING)){TAXall[UNASS_STRING]<-NA}
+   # TAXall<-as.character(TAXall[i,])
+   for(i in 1:dim(TAXall)[1]){  
+       TAX<-as.character(TAXall[i,])
+       if(AFTER==TRUE) {for(j in 2: length(TAX)){
+                            if(is.na(TAX[j])){TAX[j]<-ifelse(regexpr(ADD,TAX[j-1])>0,
+                                           TAX[j-1],paste(TAX[j-1],ADD,sep=""))}}}
+      if(AFTER==FALSE) {for(j in 2: length(TAX)){
+                            if(is.na(TAX[j])){TAX[j]<-ifelse(regexpr(ADD,TAX[j-1])>0,
+                                     TAX[j-1],ADD,paste(TAX[j-1],sep=""))}}}
+      TAXall[i,]<-TAX
+    }
+   TAXA<-colnames(TAXall)
+   SPECIES<-rownames(TAXall)
+   TAXall<-tax_table(TAXall)
+   taxa_names(TAXall)<-SPECIES
+   colnames(TAXall)<-TAXA
+   tax_table(PHYLOSEQ)<-TAXall
+ 
+   #output
+   PHYLOSEQ
+}
+
+phyloseq_2_GG<-function(which.taxa,which.phyloseq,manage.ussigned=NULL,unassign.string=NULL){  
+  RESULT<-data.frame(stringsAsFactors = F)
+  subset_phylos<-prune_taxa(taxa_names(which.phyloseq)%in%which.taxa,which.phyloseq)
+  SSUMS<-sample_sums(which.phyloseq)
+  for(i in 1: length(which.taxa))
+    {
+      actual.phylos<-prune_taxa(taxa_names(which.phyloseq)%in%which.taxa[i],which.phyloseq)
+      Abundance<-as.numeric(otu_table(actual.phylos))  
+      OTU<-rep(which.taxa[i],length(Abundance))
+      Seq.tot<-rep(SSUMS[i],length(Abundance))
+      Seq.tot<-SSUMS
+      Taxo.actual<-as.character(tax_table(actual.phylos))
+      if(manage.ussigned==T){
+        for(j in 2: length(Taxo.actual)){
+          if(is.na(Taxo.actual[j])){Taxo.actual[j]<-ifelse(regexpr(unassign.string,Taxo.actual[j-1])>0,
+                                           Taxo.actual[j-1],paste(Taxo.actual[j-1],unassign.string,sep=""))}
+        }
+      }
+      
+      Taxo.actual.rbind<-do.call("rbind", replicate(length(sample_sums(actual.phylos)), Taxo.actual, simplify = FALSE))
+      colnames(Taxo.actual.rbind)<-colnames(tax_table(which.phyloseq))
+      Sd<-sample_data(actual.phylos)
+      TEMP<-data.frame(Abundance,OTU,Seq.tot,Taxo.actual.rbind,Sd,stringsAsFactors = F)
+      RESULT<-rbind(RESULT,TEMP)
+    }
+    RESULT
+}
+
+
+
+# summarize_linda: create long and/or wide summary tables from a linda object
+summarize_linda <- function(linda.obj,
+                            format = c("both", "long", "wide"),
+                            fields = c("baseMean","log2FoldChange","lfcSE","stat","pvalue","padj","reject","df"),
+                            padj_cutoff = NULL,            # numeric e.g. 0.05 to keep only significant rows (applied to long table before pivot)
+                            taxa_colname = "taxon",
+                            write_csv = TRUE,
+                            csv_prefix = "linDA_results",
+                            write_xlsx = FALSE,
+                            xlsx_path = "linDA_results.xlsx",
+                            verbose = TRUE) {
+  format <- match.arg(format)
+  want_long <- format %in% c("both","long")
+  want_wide <- format %in% c("both","wide")
+
+  # ---- basic checks ----
+  if(!is.list(linda.obj) || is.null(linda.obj$output)) {
+    stop("`linda.obj` must be a linda result with an `output` list (e.g. linda.obj$output).")
+  }
+  if(!is.list(linda.obj$output) || length(linda.obj$output) == 0) {
+    stop("`linda.obj$output` is empty or not a list.")
+  }
+
+  # load required packages (install if missing)
+  required_pkgs <- c("dplyr", "tidyr")
+  missing_pkgs <- required_pkgs[!sapply(required_pkgs, requireNamespace, quietly = TRUE)]
+  if(length(missing_pkgs)) {
+    if(verbose) message("Installing missing packages: ", paste(missing_pkgs, collapse = ", "))
+    install.packages(missing_pkgs)
+  }
+  # for optional xlsx writing
+  if(write_xlsx) {
+    if(!requireNamespace("openxlsx", quietly = TRUE)) {
+      if(verbose) message("Installing 'openxlsx' for Excel output.")
+      install.packages("openxlsx")
+    }
+  }
+
+  library(dplyr)
+  library(tidyr)
+
+  # ---- build long table ----
+  long_list <- lapply(names(linda.obj$output), function(varname) {
+    df <- as.data.frame(linda.obj$output[[varname]])
+    # if taxa are not in rownames, try to use an existing "taxon" column
+    if(is.null(rownames(df)) || all(rownames(df) == "")) {
+      if("taxon" %in% colnames(df)) {
+        taxa <- df$taxon
+      } else {
+        taxa <- seq_len(nrow(df))
+      }
+    } else {
+      taxa <- rownames(df)
+    }
+    df[[taxa_colname]] <- taxa
+    df$variable <- varname
+    # ensure it is a data.frame
+    as.data.frame(df, stringsAsFactors = FALSE)
+  })
+
+  long_results <- bind_rows(long_list) %>%
+    select(all_of(c(taxa_colname, "variable", intersect(fields, colnames(.)))))
+
+  # reorder if possible
+  if(ncol(long_results) >= 2) {
+    long_results <- long_results %>% arrange(.data[[taxa_colname]], variable)
+  }
+
+  # apply padj cutoff if requested (only if 'padj' column exists)
+  if(!is.null(padj_cutoff)) {
+    if("padj" %in% colnames(long_results)) {
+      long_results <- long_results %>% filter(padj <= padj_cutoff)
+    } else {
+      warning("padj_cutoff supplied but 'padj' column not found in linda outputs; ignoring padj_cutoff.")
+    }
+  }
+
+  # ---- build wide table if requested ----
+  wide_results <- NULL
+  if(want_wide) {
+    # select fields that exist for pivoting
+    pivot_fields <- intersect(fields, colnames(long_results))
+    if(length(pivot_fields) == 0) {
+      stop("None of the requested `fields` are present in linda outputs; cannot build wide table.")
+    }
+
+    # pivot_wider with multiple value columns
+    wide_results <- long_results %>%
+      select(all_of(c(taxa_colname, "variable", pivot_fields))) %>%
+      pivot_wider(
+        id_cols = all_of(taxa_colname),
+        names_from = variable,
+        values_from = all_of(pivot_fields),
+        names_glue = "{variable}_{.value}"
+      ) %>%
+      arrange(.data[[taxa_colname]])
+  }
+
+  # ---- write CSV(s) ----
+  outputs <- list()
+  if(write_csv) {
+    if(want_long) {
+      long_path <- paste0(csv_prefix, "_long.csv")
+      utils::write.csv(long_results, long_path, row.names = FALSE)
+      if(verbose) message("Wrote long CSV to: ", long_path)
+      outputs$long_path <- normalizePath(long_path, mustWork = FALSE)
+    }
+    if(want_wide && !is.null(wide_results)) {
+      wide_path <- paste0(csv_prefix, "_wide.csv")
+      utils::write.csv(wide_results, wide_path, row.names = FALSE)
+      if(verbose) message("Wrote wide CSV to: ", wide_path)
+      outputs$wide_path <- normalizePath(wide_path, mustWork = FALSE)
+    }
+  }
+
+  # ---- write Excel workbook if requested ----
+  if(write_xlsx) {
+    wb <- openxlsx::createWorkbook()
+    if(want_long) {
+      openxlsx::addWorksheet(wb, "long")
+      openxlsx::writeData(wb, "long", long_results)
+    }
+    if(want_wide && !is.null(wide_results)) {
+      openxlsx::addWorksheet(wb, "wide")
+      openxlsx::writeData(wb, "wide", wide_results)
+    }
+    openxlsx::saveWorkbook(wb, xlsx_path, overwrite = TRUE)
+    if(verbose) message("Wrote Excel workbook to: ", xlsx_path)
+    outputs$xlsx_path <- normalizePath(xlsx_path, mustWork = FALSE)
+  }
+
+  # ---- prepare return object ----
+  ret <- list()
+  if(want_long) ret$long <- long_results
+  if(want_wide) ret$wide <- wide_results
+
+  # attach metadata about files written
+  ret$files <- outputs
+
+  invisible(ret)
+}
+
+Linda_long<-function(LINDA){
+  long_results <- bind_rows(
+  lapply(names(LINDA$output), function(varname) {
+    df <- as.data.frame(LINDA$output[[varname]])
+    # ensure taxa are a column (rownames in output correspond to taxa)
+    df$taxon <- rownames(df)
+    df$variable <- varname
+    # keep columns you want; adjust/select more if desired
+    df %>% select(taxon, variable, baseMean, log2FoldChange, lfcSE, stat, pvalue, padj, reject, df)
+  }),
+  .id = NULL
+) %>%
+  arrange(taxon, variable)
+long_results
+} 
+
+```
+
+
+
+# Uprava dat
+
+- PHS_mouse - mysi data
+- PHS_konz - konzervy
+
+- vsechny analyzy delam na rarefied datech
+```{r}
+load("D:/SEQ/BED/SEQ BED MICE/PHYLOSEQ_both.R")
+PHYLOSEQ_both
+PHYLOSEQ_both_final<-manage_unassigned(PHYLOSEQ=PHYLOSEQ_both,UNASS_STRING=NA,ADD="",AFTER=TRUE)
+
+PHYLOSEQ_choc <- subset_samples(PHYLOSEQ_both_final, EXP %in% c("2", "5"))
+table(sample_data(PHYLOSEQ_choc)$EXP)
+table(sample_data(PHYLOSEQ_choc)$food_restriction)
+
+#mouse ID
+sample_data(PHYLOSEQ_choc)$ID<-(as.factor(sample_data(PHYLOSEQ_choc)$ID))
+rank_names(PHYLOSEQ_choc)
+
+Reads<-sample_sums(PHYLOSEQ_choc)
+taxa_table<-data.frame(otu_table(PHYLOSEQ_choc))
+metadata<-data.frame(sample_data(PHYLOSEQ_choc))
+
+# View(sample_data(PHYLOSEQ_choc))
+class(taxa_table)<-"data.frame"
+class(metadata)<-"data.frame"
+metadata$ID
+
+# View(sample_data(PHYLOSEQ_choc))
+metadata$mouse_ID <- sub(
+  "^(Exp[25]+)[-_]([0-9]+).*[0-9](FR|R)$",
+  "\\1_\\2_\\3",
+  metadata$ID
+)
+metadata$mouse_ID <- factor(metadata$mouse_ID)
+View(metadata)
+
+# all(rownames(metadata) == sample_names(PHYLOSEQ_choc))
+rownames(taxa_table)<-sample_names(PHYLOSEQ_choc)
+rownames(metadata)<-sample_names(PHYLOSEQ_choc)
+sample_data(PHYLOSEQ_choc) <- sample_data(metadata)
+head(sample_data(PHYLOSEQ_choc))
+metadata$Reads<-Reads
+
+object.size(taxa_table)
+dim(taxa_table)
+
+View(sample_data(PHYLOSEQ_choc))
+
+# prune sample(s) where mouse_ID is Exp5_6_FR
+PHYLOSEQ_choc_filtered <- prune_samples(
+  sample_data(PHYLOSEQ_choc)$mouse_ID != "Exp5_6_FR",
+  PHYLOSEQ_choc
+)
+
+
+```
+
+# Subset
+
+- Analyzy delam na datech z timepoint 3 - 4. Zajimaji mne primarne zmeny v ramci jedince v dusledku experimentalniho zasahu, tj. timepoint3 beru jako baseline a pomoci interkaci zjistuju, co ze odlisnym zpusobem zmenilo mezi experimentalnimi skupinami 
+- 
+```{r}
+PHS_mouse.23<-prune_samples(sample_data(PHYLOSEQ_choc_filtered)$sampling%in%c("2","3"),PHYLOSEQ_choc_filtered)
+
+
+# sample_data(PHS_mouse.24)$EXP_ABA<-paste0(sample_data(PHS_mouse.34)$ABA,sample_data(PHS_mouse.34)$EXP,"_")
+sample_data(PHS_mouse.23)$food_restriction<-as.factor(sample_data(PHS_mouse.23)$food_restriction)
+sample_data(PHS_mouse.23)$restrain<-as.factor(sample_data(PHS_mouse.23)$restrain)
+
+PHS_mouse.23.G<-tax_glom(PHS_mouse.23,"Genus")
+
+PHS_mouse.23.prop<-transform_sample_counts(PHS_mouse.23,function(x) x/sum(x))
+PHS_mouse.23.G.prop<-transform_sample_counts(PHS_mouse.23.G,function(x) x/sum(x))
+```
+
+# Trojna interakce: ABA x EXP x sampling
+
+```{r fig.width=15, fig.height=15}
+
+#################################
+#####Genus level#################
+#################################
+PHS_mouse.23.G
+# Keep only taxa present in ≥ 3 mice
+PHS_mouse.23.G.filt <- filter_taxa(
+  PHS_mouse.23.G,
+  function(x) sum(x > 0) >= 3,
+  prune = TRUE
+)
+PHS_mouse.23.G.filt
+
+PHS_mouse.23.G.prop.filt<-transform_sample_counts(PHS_mouse.23.G.filt,function(x) x/sum(x))
+
+rank_names(PHS_mouse.23.G.filt)
+# View(sample_data(PHS_mouse.23.G.filt))
+
+table(sample_data(PHS_mouse.23.G.filt)$mouse_ID)
+# View(sample_data(PHS_mouse.23.G.prop.filt))
+# View(otu_table(PHS_mouse.23.G.prop.filt))
+
+# --- Extract OTU table ---
+otu <- as.data.frame(otu_table(PHS_mouse.23.G))  # ASVs are rows by default
+
+# --- Extract Genus ---
+taxa <- as.character(tax_table(PHS_mouse.23.G)[, "Genus"])
+
+# --- Fallback to ASV names if Genus is NA ---
+taxa[is.na(taxa)] <- rownames(otu)[is.na(taxa)]
+dim(otu)            # rows = ?, cols = ?
+dim(tax_table(PHS_mouse.23.G))  # rows = ?, cols = ?
+otu_trans <- t(otu) 
+
+View(taxa)
+head(otu_trans)
+
+# --- Replace OTU rownames with taxa ---
+rownames(otu_trans) <- taxa
+# --- Meta data ---
+meta <- data.frame(sample_data(PHS_mouse.23.G))
+
+otu_back<- t(otu_trans)
+head(otu_back)
+
+meta <- meta[rownames(otu_back), ]  # align meta with samples
+
+all(rownames(otu_back) == rownames(meta))  # should be TRUE
+
+# --- Condition/factor for ALDEx2 ---
+conds <- meta$sampling
+length(conds)
+ncol(otu_trans)
+meta <- meta[order(meta$mouse_ID, meta$sampling), ]
+conds <- meta$sampling
+# --- Run ALDEx2 ---
+library(ALDEx2)
+taxa_unique <- make.unique(taxa)
+any(duplicated(rownames(otu_trans)))
+
+# 1. Extract OTU table (ASVs x samples → transpose)
+otu <- as.data.frame(otu_table(PHS_mouse.23.G))
+otu_trans <- t(otu)   # features (ASVs) x samples
+
+# 2. Extract genus
+taxa <- as.character(tax_table(PHS_mouse.23.G)[, "Genus"])
+taxa[is.na(taxa)] <- rownames(otu)
+
+# 3. Make genus names unique
+taxa_unique <- make.unique(taxa)
+
+# 4. ASSIGN THEM (this was missing)
+rownames(otu_trans) <- taxa_unique
+
+# 5. VERIFY
+any(duplicated(rownames(otu_trans)))  # MUST be FALSE
+
+all(colnames(otu_trans) %in% rownames(meta))
+meta_ord <- meta[order(meta$mouse_ID, meta$sampling), ]
+reads_ord <- otu_trans[, rownames(meta_ord)]
+conds_ord <- meta_ord$sampling
+cbind(
+  sample = colnames(reads_ord),
+  mouse  = meta_ord$mouse_ID,
+  sampling = meta_ord$sampling
+)
+
+clr <- aldex.clr(
+  reads_ord,
+  conds_ord,
+  mc.samples = 128,
+  denom = "all"
+)
+
+tt <- aldex.ttest(clr, paired.test = TRUE)
+ef <- aldex.effect(clr)
+
+# 4. Final results with genus names
+res <- data.frame(
+  Genus  = rownames(ef),
+  effect = ef$effect,
+  p      = tt$we.ep,
+  padj   = p.adjust(tt$we.ep, "BH"),
+  row.names = NULL
+)
+
+head(res)
+res_sig <- subset(res, padj < 0.05)
+res_sig[order(abs(res_sig$effect), decreasing = TRUE), ]
+View(res_sig)
+
+res_sig$direction <- ifelse(res_sig$effect > 0, "Increase (2 → 3)", "Decrease (2 → 3)")
+res_sig$Genus <- factor(
+  res_sig$Genus,
+  levels = res_sig$Genus[order(res_sig$effect)]
+)
+library(ggplot2)
+
+choc_plot<-ggplot(res_sig, aes(x = effect, y = Genus, fill = direction)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_fill_manual(
+    values = c("Decrease (2 → 3)" = "#d73027",
+               "Increase (2 → 3)" = "#1a9850")
+  ) +
+  labs(
+    title = "Differentially abundant genera between sampling 2 and 3 (chocolate group) - efect of chocolate",
+    x = "ALDEx2 effect size (CLR difference)",
+    y = "Genus"
+  ) + theme(
+  plot.title = element_text(
+    size = 22,
+    face = "bold",
+    hjust = 0.68   # try 0.1–0.3 to fine-tune
+  ),
+  axis.text = element_text(size = 24, face = "bold"),
+  axis.text.x = element_text(size = 24, face = "bold"),
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  panel.background = element_rect(fill = "white", colour = NA),
+  plot.background = element_rect(fill = "white", colour = NA),
+  axis.title.y = element_text(size = 30, face = "bold"),
+  axis.title.x = element_text(size = 20, face = "bold"),
+  legend.title = element_text(size = 20),
+  legend.text = element_text(size = 20)
+)
+
+# ggsave("D:/SEQ/BED/SEQ BED MICE/chocolate_ALDEx2.png", plot = choc_plot, dpi = 300, width = 36, height = 45, units = "cm")
+
+# dodělat rozdíly mezi všechny EXP kromě ATB exp mezi 1 a 2 samplingem
+# plus dodělat metabolické dráhy mezi 2 a 3 samplingem u choc a potenciálně mezi 1 a 2 samplingem když budou rozdíly ve stresorech
+
+
+PHYLOSEQ_both_final<-manage_unassigned(PHYLOSEQ=PHYLOSEQ_both,UNASS_STRING=NA,ADD="",AFTER=TRUE)
+View(sample_data(PHYLOSEQ_both_final))
+
+PHYLOSEQ_noATB <- subset_samples(PHYLOSEQ_both_final, EXP %in% c("1", "2","4","5"))
+table(sample_data(PHYLOSEQ_noATB)$EXP)
+table(sample_data(PHYLOSEQ_noATB)$food_restriction)
+
+#mouse ID
+sample_data(PHYLOSEQ_noATB)$ID<-(as.factor(sample_data(PHYLOSEQ_noATB)$ID))
+rank_names(PHYLOSEQ_noATB)
+
+Reads<-sample_sums(PHYLOSEQ_noATB)
+taxa_table<-data.frame(otu_table(PHYLOSEQ_noATB))
+metadata<-data.frame(sample_data(PHYLOSEQ_noATB))
+
+# View(sample_data(PHYLOSEQ_noATB))
+class(taxa_table)<-"data.frame"
+class(metadata)<-"data.frame"
+metadata$ID
+
+# View(sample_data(PHYLOSEQ_noATB))
+metadata$mouse_ID <- sub(
+  "^(Exp[15]+)[-_]([0-9]+).*[0-9](FR|R)$",
+  "\\1_\\2_\\3",
+  metadata$ID
+)
+metadata$mouse_ID <- factor(metadata$mouse_ID)
+View(metadata)
+
+# all(rownames(metadata) == sample_names(PHYLOSEQ_noATB))
+rownames(taxa_table)<-sample_names(PHYLOSEQ_noATB)
+rownames(metadata)<-sample_names(PHYLOSEQ_noATB)
+sample_data(PHYLOSEQ_noATB) <- sample_data(metadata)
+head(sample_data(PHYLOSEQ_noATB))
+metadata$Reads<-Reads
+
+object.size(taxa_table)
+dim(taxa_table)
+
+View(sample_data(PHYLOSEQ_noATB))
+
+# prune sample(s) where mouse_ID is Exp5_6_FR
+PHYLOSEQ_noATB_filtered <- prune_samples(
+  sample_data(PHYLOSEQ_noATB)$mouse_ID != "Exp5_6_FR",
+  PHYLOSEQ_noATB
+)
+table(sample_data(PHYLOSEQ_noATB_filtered)$EXP)
+
+PHS_mouse.12<-prune_samples(sample_data(PHYLOSEQ_noATB_filtered)$sampling%in%c("1","2"),PHYLOSEQ_noATB_filtered)
+
+sample_data(PHS_mouse.12)$food_restriction<-as.factor(sample_data(PHS_mouse.12)$food_restriction)
+sample_data(PHS_mouse.12)$restrain<-as.factor(sample_data(PHS_mouse.12)$restrain)
+
+PHS_mouse.12.G<-tax_glom(PHS_mouse.12,"Genus")
+
+# PHS_mouse.12.prop<-transform_sample_counts(PHS_mouse.12,function(x) x/sum(x))
+# PHS_mouse.12.G.prop<-transform_sample_counts(PHS_mouse.12.G,function(x) x/sum(x))
+
+#################################
+#####Genus level#################
+#################################
+PHS_mouse.12.G
+table(sample_data(PHS_mouse.12.G)$mouse_ID)
+# View(sample_data(PHS_mouse.12.G))
+# View(otu_table(PHS_mouse.12.G))
+
+# --- Extract OTU table ---
+otu <- as.data.frame(otu_table(PHS_mouse.12.G))  # ASVs are rows by default
+
+# --- Extract Genus ---
+taxa <- as.character(tax_table(PHS_mouse.12.G)[, "Genus"])
+
+# --- Fallback to ASV names if Genus is NA ---
+taxa[is.na(taxa)] <- rownames(otu)[is.na(taxa)]
+dim(otu)            # rows = ?, cols = ?
+dim(tax_table(PHS_mouse.12.G))  # rows = ?, cols = ?
+otu_trans <- t(otu) 
+
+# View(taxa)
+# head(otu_trans)
+
+# --- Replace OTU rownames with taxa ---
+rownames(otu_trans) <- taxa
+# --- Meta data ---
+meta <- data.frame(sample_data(PHS_mouse.12.G))
+
+otu_back<- t(otu_trans)
+head(otu_back)
+
+meta <- meta[rownames(otu_back), ]  # align meta with samples
+
+all(rownames(otu_back) == rownames(meta))  # should be TRUE
+all(colnames(otu_trans) %in% rownames(meta))
+
+meta_ord <- meta[order(meta$mouse_ID, meta$sampling), ]
+reads_ord <- otu_trans[, rownames(meta_ord)]
+conds_ord <- meta_ord$sampling
+cbind(
+  sample = colnames(reads_ord),
+  mouse  = meta_ord$mouse_ID,
+  sampling = meta_ord$sampling
+)
+
+meta <- data.frame(sample_data(PHS_mouse.12.G))
+meta$sample <- rownames(meta)
+
+meta$ind_mouse <- str_extract(meta$sample, "(?<=Exp[0-9][-_])[0-9]+")
+meta$sampling <- str_extract(meta$sample, "(?<=-|/)[12](?=[FR])")
+meta$experiment <- str_extract(meta$sample, "^Exp[0-9]+")
+meta$mouse_ID_true <- paste(meta$experiment, meta$ind_mouse, sep = "_")
+meta$mouse_ID_true <- factor(meta$mouse_ID_true)
+meta$sampling <- factor(meta$sampling, levels = c("1", "2"))
+table(meta$mouse_ID_true, meta$sampling)
+
+meta_ord <- meta[order(meta$mouse_ID_true, meta$sampling), ]
+reads_ord <- otu_trans[, meta_ord$sample]
+conds_ord <- meta_ord$sampling
+cbind(
+  sample   = meta_ord$sample,
+  mouse    = meta_ord$mouse_ID_true,
+  sampling = meta_ord$sampling
+)
+
+meta$stressor <- ifelse(grepl("FR$", meta$sample), "FR", "R")
+meta$stressor <- factor(meta$stressor, levels = c("FR", "R"))
+
+ord <- meta[, c(
+  "sample",
+  "experiment",
+  "ind_mouse",
+  "stressor",
+  "sampling"
+)]
+
+ord$ind_mouse <- as.integer(ord$ind_mouse)
+ord$sampling  <- as.integer(ord$sampling)
+ord <- ord[order(
+  ord$experiment,
+  ord$ind_mouse,
+  ord$stressor,   # FR block, then R block
+  ord$sampling    # 1 then 2 (THIS defines the pair)
+), ]
+
+otu_trans <- otu_trans[, ord$sample]
+conds     <- ord$sampling
+
+matrix(colnames(otu_trans), ncol = 2, byrow = TRUE)[1:40, ]
+matrix(conds, ncol = 2, byrow = TRUE)[1:90, ]
+
+clr <- aldex.clr(reads = otu_trans, conds = conds, mc.samples = 128)
+tt  <- aldex.ttest(clr, paired.test = TRUE)
+
+ef <- aldex.effect(clr)
+
+# 4. Final results with genus names
+res <- data.frame(
+  Genus  = rownames(ef),
+  effect = ef$effect,
+  p      = tt$we.ep,
+  padj   = p.adjust(tt$we.ep, "BH"),
+  row.names = NULL
+)
+
+head(res)
+res_sig <- subset(res, padj < 0.05)
+res_sig[order(abs(res_sig$effect), decreasing = TRUE), ]
+View(res_sig)
+
+res_sig$direction <- ifelse(res_sig$effect > 0, "Increase (1 → 2)", "Decrease (1 → 2)")
+res_sig$Genus <- factor(
+  res_sig$Genus,
+  levels = res_sig$Genus[order(res_sig$effect)]
+)
+library(ggplot2)
+
+stresc_plot<-ggplot(res_sig, aes(x = effect, y = Genus, fill = direction)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_fill_manual(
+    values = c("Decrease (1 → 2)" = "#d73027",
+               "Increase (1 → 2)" = "#1a9850")
+  ) +
+  labs(
+    title = "Differentially abundant genera between sampling 1 and 2 (all groups) - effect of stresor",
+    x = "ALDEx2 effect size (CLR difference)",
+    y = "Genus"
+  ) +
+ theme(
+  plot.title = element_text(
+    size = 23,
+    face = "bold",
+    hjust = 0.65   # try 0.1–0.3 to fine-tune
+  ),
+  axis.text = element_text(size = 24, face = "bold"),
+  axis.text.x = element_text(size = 24, face = "bold"),
+  panel.grid.major = element_blank(),
+  panel.grid.minor = element_blank(),
+  panel.background = element_rect(fill = "white", colour = NA),
+  plot.background = element_rect(fill = "white", colour = NA),
+  axis.title.y = element_text(size = 30, face = "bold"),
+  axis.title.x = element_text(size = 20, face = "bold"),
+  legend.title = element_text(size = 20),
+  legend.text = element_text(size = 20)
+)
+
+# ggsave("D:/SEQ/BED/SEQ BED MICE/stresc_plot_ALDEx2.png", plot = stresc_plot, dpi = 300, width = 35, height = 45, units = "cm")
+
+```
